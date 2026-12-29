@@ -105,32 +105,59 @@ static bool vfm_run(unsigned div, vf_t *s) {
     return true;
 }
 
-/* GFSK: continuous packet catcher.  "GPK seq t_us n flags rssi10 cfo_hz dev_hz errs crc" + n bytes. */
+/* BIGCAP reorders the halves into one span, dropping opt_last_lag samples
+ * from its beginning. Each new snapshot starts a fresh demodulation block. */
+static bool gfsk_next_snapshot(cont_t *c, unsigned sample_rate) {
+    uint32_t elapsed;
+    if (fast_capture(c->n, c->div, &elapsed)) return false;
+    int64_t t0 = opt_last_t0 + (int64_t)((uint64_t)opt_last_lag * 1000000u / sample_rate);
+    if (c->blocks) {
+        uint64_t span = (uint64_t)(t0 - c->blk_t0) * sample_rate / 1000000u;
+        c->blk_gap = span > c->n ? (uint32_t)(span - c->n) : 0;
+        c->lost += c->blk_gap;
+        if (c->blk_gap > c->maxgap) c->maxgap = c->blk_gap;
+    }
+    c->blk_t0 = t0;
+    c->blocks++;
+    return true;
+}
+
+/* GFSK/GFSKL packet catcher. "GPK seq t_us n flags rssi10 cfo_hz dev_hz errs crc" + n bytes. */
 static bool gfsk_run(unsigned div, gf_t *g) {
     g->fin = hw_rates[div];
-    if (!gf_init(g)) { reply("ERR gfsk_args\n"); return false; }
-    unsigned words = CONT_WORDS; bool ring = false; uint32_t *cbuf = NULL, *hits = NULL; gf_pkt_t *pk = NULL; uint8_t *pool = NULL, *bits = NULL; int32_t *sb = NULL;
+    const char *mode = g->long_frames ? "GFSKL" : "GFSK";
+    if (!gf_init(g)) { reply(g->long_frames ? "ERR gfskl_args\n" : "ERR gfsk_args\n"); return false; }
+    unsigned words = g->long_frames ? BIG_MAX : CONT_WORDS;
+    bool ring = false; uint32_t *cbuf = NULL, *hits = NULL; gf_pkt_t *pk = NULL; uint8_t *pool = NULL, *bits = NULL; int32_t *sb = NULL;
     dm_release();
-    for (; words >= CONT_WORDS / 2; words /= 2) {
-        cbuf = heap_caps_malloc(words * 4, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        ring = cbuf && ring_open();
+    for (;;) {
+        /* Long snapshots are decoded in the dump bank after it returns to the CPU. */
+        if (!g->long_frames) cbuf = heap_caps_malloc(words * 4, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        ring = (g->long_frames || cbuf) && ring_open();
         sb = dm_fast_alloc(GF_SBUF * 4);
-        bits = dm_fast_alloc(GF_MAXBITS);
+        bits = dm_fast_alloc(gf_scratch_bits(g));
         hits = dm_fast_alloc(256 * 4);
         pk = heap_caps_malloc(48 * sizeof(gf_pkt_t), MALLOC_CAP_8BIT);
         pool = heap_caps_malloc(4096, MALLOC_CAP_8BIT);
-        if (cbuf && ring && hits && pk && pool && bits && sb) break;
+        if (ring && hits && pk && pool && bits && sb) break;
         if (ring) ring_close();
-        free(cbuf); free(hits); free(pk); free(pool); free(bits); free(sb); cbuf = NULL; ring = false;
+        free(cbuf); free(hits); free(pk); free(pool); free(bits); free(sb);
+        if (g->long_frames || words == CONT_WORDS / 2) {
+            char e[64]; snprintf(e, sizeof(e), "ERR gfsk_memory %u\n", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)); reply(e); return false;
+        }
+        words /= 2;
     }
-    if (!cbuf) { char e[64]; snprintf(e, sizeof(e), "ERR gfsk_memory %u\n", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)); reply(e); return false; }
     g->bits = bits; g->sbuf = sb;
     char h[160];
-    snprintf(h, sizeof(h), "OK GFSK %u %u %u %u %u %08" PRIx32 " %u %u %u %d %u\n", g->fin, g->R, g->fin / g->R, g->sps, g->mode, g->sync, g->nbits, g->maxerr,
+    snprintf(h, sizeof(h), "OK %s %u %u %u %u %u %08" PRIx32 " %u %u %u %d %u\n", mode, g->fin, g->R, g->fin / g->R, g->sps, g->mode, g->sync, g->nbits, g->maxerr,
              g->len, g->chan, words);
     reply(h);
     static cont_t c;
-    cont_start(&c, div, cbuf, words);
+    if (g->long_frames) {
+        memset(&c, 0, sizeof(c));
+        c.div = div; c.n = words; c.cps = hw_cps[div]; c.buf = DUMP_BUF;
+        prepare_rx();
+    } else cont_start(&c, div, cbuf, words);
     uint32_t seq = 0, overruns = 0; bool stop = false; const char *why = "stop";
     int64_t last_progress = esp_timer_get_time(); unsigned last_tail = 0;
     while (!stop) {
@@ -141,9 +168,10 @@ static bool gfsk_run(unsigned div, gf_t *g) {
             if (esp_timer_get_time() - last_progress > 2000000) { why = "stalled"; stop = true; }
         }
         if (stop) break;
-        if (!cont_next(&c)) { why = "capture_error"; break; }
+        bool ready = g->long_frames ? gfsk_next_snapshot(&c, g->fin) : cont_next(&c);
+        if (!ready) { why = "capture_error"; break; }
         uint32_t c1 = esp_cpu_get_cycle_count();
-        unsigned np = gf_block(g, cbuf, words, hits, 256, pk, 48, pool, 4096);
+        unsigned np = gf_block(g, c.buf, words, hits, 256, pk, 48, pool, 4096);
         for (unsigned j = 0; j < np; j++) {
             const gf_pkt_t *p = &pk[j];
             int64_t t = c.blk_t0 + (int64_t)((uint64_t)p->pos * 1000000u / g->fin);
@@ -158,10 +186,11 @@ static bool gfsk_run(unsigned div, gf_t *g) {
         if (st_tail != last_tail || !ring_used()) { last_tail = st_tail; last_progress = esp_timer_get_time(); }
         if (esp_timer_get_time() - last_progress > 2000000) { why = "stalled"; break; }
     }
-    cont_stop(&c);
+    if (g->long_frames) cont_last = c;
+    else cont_stop(&c);
     ring_close();
     g->bits = NULL; g->sbuf = NULL; gf_last = *g; gf_have = true;
-    snprintf(h, sizeof(h), "END GFSK %" PRIu32 " %" PRIu32 " %" PRIu64 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %s\n", seq, c.blocks, c.lost, overruns,
+    snprintf(h, sizeof(h), "END %s %" PRIu32 " %" PRIu32 " %" PRIu64 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %s\n", mode, seq, c.blocks, c.lost, overruns,
              g->hits, g->pkts, g->crc_ok, why);
     burst_serial_drain_stop();
     reply(h);
@@ -196,6 +225,26 @@ static bool gf_parse(const char *args, unsigned div, gf_t *g) {
     if (mode == 1 && m < 5) return false;          /* sync word required */
     if (div == 2) return R >= 4;                   /* 20 MS/s: CPU only with R >= 4 */
     return div >= 3 && div <= 5;
+}
+/* GFSKL <rate_idx> <R> <kbps> <len> <sync_hex> <prefix24_hex> <mask24_hex> [<maxerr>] */
+static bool gf_parse_long(const char *args, unsigned *div, gf_t *g) {
+    unsigned R, kbps, len, maxerr = 1;
+    uint32_t sync, prefix, prefix_mask;
+    int used;
+    if (sscanf(args, "%u %u %u %u %" SCNx32 " %" SCNx32 " %" SCNx32 " %n",
+               div, &R, &kbps, &len, &sync, &prefix, &prefix_mask, &used) != 7) return false;
+    char extra;
+    if (args[used] && sscanf(args + used, "%u %c", &maxerr, &extra) != 1) return false;
+    if (*div < 2 || *div > 5 || !kbps || !R) return false;
+    if (*div == 2 && R < 4) return false;
+    unsigned fin = hw_rates[*div];
+    uint64_t bit_rate = (uint64_t)kbps * 1000;
+    if (fin % R || (fin / R) % bit_rate) return false;
+    *g = (gf_t){
+        .R = R, .sps = fin / R / bit_rate, .mode = 1, .nbits = 32, .maxerr = maxerr, .len = len,
+        .sync = sync, .long_frames = 1, .prefix = prefix, .prefix_mask = prefix_mask,
+    };
+    return true;
 }
 /* VFM argument parser: <D> <px> <std> <pol(host: 1 tip lowest, 2 tip highest)> <sel> <kBps> [<cseg> [<every> [<step>]]]
  * cseg > 0 requests colour (VFMCOLOR, vc_cfg): cseg U/V pairs per line, every n-th line (0 = automatic), phase of
@@ -251,6 +300,11 @@ static bool demod_command(const char *line) {
     if (!strncmp(line, "GFSK ", 5)) {
         unsigned div; int nn = 0; static gf_t gs;
         if (sscanf(line + 5, "%u%n", &div, &nn) != 1 || div > 5 || !gf_parse(line + 5 + nn, div, &gs)) { reply("ERR gfsk_args\n"); return true; }
+        gfsk_run(div, &gs); return true;
+    }
+    if (!strncmp(line, "GFSKL ", 6)) {
+        unsigned div; static gf_t gs;
+        if (!gf_parse_long(line + 6, &div, &gs)) { reply("ERR gfskl_args\n"); return true; }
         gfsk_run(div, &gs); return true;
     }
     if (!strcmp(line, "DSTAT?")) { dm_stat(); return true; }

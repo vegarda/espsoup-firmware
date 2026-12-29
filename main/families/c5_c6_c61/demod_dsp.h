@@ -727,20 +727,27 @@ static unsigned DM_ATTR vf_block_p8(vf_t *s, const uint8_t *x, unsigned n, uint3
 #define GF_F_BLE 4u         /* payload = de-whitened BLE PDU + CRC (LSB-first bytes) */
 #define GF_F_LEN 8u         /* BLE: length field above the limit (header only) */
 #define GF_MAXBITS 2112u
+#define GF_LONG_MAX_BYTES 1024u
 #define GF_SBUF 560u        /* >= 31*16 + 2*16 + 3 */
 typedef struct { uint32_t pos; uint16_t n, off; uint8_t flags, errs; int16_t rssi10; int32_t cfo_hz, dev_hz; } gf_pkt_t;
 typedef struct {
     /* configuration */
     unsigned fin, R, sps, mode, nbits, maxerr, len, okonly; int chan;
     uint32_t sync;                                   /* BLE: access address; mode 1: sync word (air order, MSB = first bit) */
+    unsigned long_frames;                           /* sync-word mode with a masked three-byte payload prefix */
+    uint32_t prefix, prefix_mask;
     /* derived */
     uint32_t pat, mask, amask;
-    uint8_t *bits;                                   /* GF_MAXBITS scratch (caller) */
+    uint8_t *bits;                                   /* gf_scratch_bits(g) bytes (caller) */
     int32_t *sbuf;                                   /* GF_SBUF scratch (caller): S of the timing-candidate window */
     /* statistics */
     uint32_t blocks, hits, hit_ovf, pkts, crc_ok, trunc, rejected, pool_ovf;
     uint64_t cyc_scan, cyc_dec, samples;
 } gf_t;
+
+static unsigned gf_scratch_bits(const gf_t *g) {
+    return g->long_frames ? g->len * 8 : GF_MAXBITS;
+}
 
 static uint32_t gf_rev32(uint32_t x) { uint32_t r = 0; for (int i = 0; i < 32; i++) r |= ((x >> i) & 1u) << (31 - i); return r; }
 static int gf_init(gf_t *g) {
@@ -755,7 +762,10 @@ static int gf_init(gf_t *g) {
         if (g->nbits < 8 || g->nbits > 32) return 0;
         g->mask = (1u << (g->nbits - 1)) - 1; g->pat = g->mask; g->amask = 0xffffffffu;   /* transitions: r ^ (r >> 1) */
     }
-    if (g->len < 1 || g->len > 255) return 0;
+    if (g->long_frames) {
+        if (g->mode != 1 || g->len < 3 || g->len > GF_LONG_MAX_BYTES ||
+            (g->prefix | g->prefix_mask) > 0xffffffu) return 0;
+    } else if (g->len < 1 || g->len > 255) return 0;
     return 1;
 }
 DM_INLINE int32_t dm_I(uint32_t x) { return ((int32_t)(x << 22)) >> 22; }
@@ -910,6 +920,19 @@ static unsigned gf_decode(gf_t *g, const uint32_t *w, unsigned nout, int32_t dci
     unsigned want = g->mode == 0 ? 16 : g->len * 8, nbits = 0, flags = 0, kl = k;
     unsigned wr = g->mode == 0 ? gf_whiten_init(g->chan) : 0;
     int32_t chunk[64];
+    if (g->long_frames) {
+        /* Check the prefix before treating the rest of this window as payload.
+         * A shorter packet using the same sync word must not hide a later hit. */
+        if (gf_adv(&it, chunk, 24, sps) != 24) return 0;
+        uint32_t prefix = 0;
+        for (unsigned j = 0; j < 24; j++) {
+            g->bits[j] = chunk[j] > thr;
+            prefix = (prefix << 1) | g->bits[j];
+        }
+        if ((prefix ^ g->prefix) & g->prefix_mask) return 0;
+        nbits = 24;
+        kl = k + nbits * sps;
+    }
     while (nbits < want) {
         unsigned req = want - nbits; if (req > 64) req = 64;
         if (g->mode == 0 && nbits < 16 && req > 16 - nbits) req = 16 - nbits;
@@ -928,6 +951,7 @@ static unsigned gf_decode(gf_t *g, const uint32_t *w, unsigned nout, int32_t dci
             if (L > g->len) flags |= GF_F_LEN; else want = 16 + 8 * L + 24;
         }
     }
+    if (g->long_frames) nbits &= ~7u;                /* omit an incomplete final byte */
     unsigned nbytes = (nbits + 7) / 8;
     if (nbytes > room) return 0xffffffffu;                    /* pool full */
     memset(data, 0, nbytes);

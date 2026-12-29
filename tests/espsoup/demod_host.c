@@ -8,6 +8,7 @@
  *
  *   demod_host vfm  in.u32 out.bin fin words gap D px std pol sel rate_Bps
  *   demod_host gfsk in.u32 out.bin fin words gap R sps mode len sync nbits maxerr chan okonly
+ *   demod_host gfskl in.u32 out.bin fin words gap R sps 1 len sync nbits maxerr chan okonly prefix24 mask24
  *   demod_host vfm1 / gfsk1 ...   same, but one single block (= VFMDATA / GFDATA on the device)
  *   demod_host vfmp in.u8 out.bin 0 bytes gap D px std pol sel rate_Bps [cseg every step col.bin]
  *                                                     PARLIO bytes at 40 MS/s (vf_block_p8), optional colour records
@@ -91,8 +92,14 @@ int main(int argc, char **argv) {
         gf_t g; memset(&g, 0, sizeof(g));
         g.fin = fin; g.R = atoi(argv[7]); g.sps = atoi(argv[8]); g.mode = atoi(argv[9]); g.len = atoi(argv[10]);
         g.sync = (uint32_t)strtoul(argv[11], NULL, 16); g.nbits = atoi(argv[12]); g.maxerr = atoi(argv[13]); g.chan = atoi(argv[14]); g.okonly = atoi(argv[15]);
+        if (!strncmp(mode, "gfskl", 5)) {
+            if (argc != 18) { fprintf(stderr, "gfskl needs a prefix and mask\n"); return 2; }
+            g.long_frames = 1;
+            g.prefix = (uint32_t)strtoul(argv[16], NULL, 16);
+            g.prefix_mask = (uint32_t)strtoul(argv[17], NULL, 16);
+        }
         if (!gf_init(&g)) { fprintf(stderr, "bad gfsk config\n"); return 2; }
-        uint8_t bits[GF_MAXBITS]; static int32_t sbuf[GF_SBUF]; g.bits = bits; g.sbuf = sbuf;
+        static uint8_t bits[GF_LONG_MAX_BYTES * 8]; static int32_t sbuf[GF_SBUF]; g.bits = bits; g.sbuf = sbuf;
         uint32_t hits[256]; gf_pkt_t pk[64]; static uint8_t pool[8192];
         uint32_t blk = 0; size_t pos = 0;
         while (pos + words <= nw) {

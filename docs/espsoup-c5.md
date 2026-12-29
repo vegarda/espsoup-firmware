@@ -30,7 +30,7 @@ Contents: [Compatibility](#compatibility) · [Hardware findings](#hardware-findi
 ## Compatibility
 
 * `INFO` stays `C5SDR 6 burst 16380`. `CAPS` additionally contains
-  `BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT DCCAL PARLIO VFMCOLOR`.
+  `BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT GFSKLONG GFSKHOP DCCAL PARLIO VFMCOLOR`.
 * `LIMITS?` keeps all upstream keys and adds `maxSamples` (32704), `stream`,
   `cspec`, `ddc`, `spec`, `freqStepHz` (1000) and `lockMHz`
   (`[[2130,2730],[4790,5990]]`, the measured exact-tuning ranges).
@@ -49,7 +49,7 @@ Contents: [Compatibility](#compatibility) · [Hardware findings](#hardware-findi
   driver path (`TUNEM 4`), see [Tuning](#tuning-tunem).
 * The I/Q orientation is the upstream one (the host negates Q); all binary
   payloads carry a CRC32 (zlib polynomial).
-* Long-running commands (`STREAM`, `CSPEC`, `CPKT`, `VFM`, `GFSK`, `SWEEP`,
+* Long-running commands (`STREAM`, `CSPEC`, `CPKT`, `VFM`, `GFSK`, `GFSKL`, `GFSKHOP`, `SWEEP`,
   `PRUN`) stop on any line from the host (e.g. `STOP`) and end with an
   `END …` line.
 
@@ -135,6 +135,8 @@ All new commands are listed in `CAPS` by the token in brackets. Rate index
 | `VFM … <kBps> <cseg> [<every> [<step>]]` [VFMCOLOR] | additional `VFC` colour frames, see [Colour](#colour-vfmcolor) | PARLIO source only |
 | `VCDATA [<VFM args>]` [VFMCOLOR] | `PDATA …` + `VCX …` | diagnostic: snapshot + device luma/colour records (bit-exact check) |
 | `GFSK <rate_idx> <R> <kbps> <mode> [<len> [<sync_hex> [<nbits> [<maxerr> [<chan> [<okonly>]]]]]]` [GFSKPKT] | see [GFSK](#gfsk--packet-catcher) | |
+| `GFSKL <rate_idx> <R> <kbps> <len> <sync_hex> <prefix24_hex> <mask24_hex> [<maxerr>]` [GFSKLONG] | see [GFSKL](#gfskl--long-packet-capture) | |
+| `GFSKHOP …`, `HOPMAP …` [GFSKHOP] | see [GFSKHOP](#gfskhop--slotted-hopping-receiver) | |
 | `DSTAT?` | statistics of the last VFM/GFSK run | |
 | `DCCAL`, `DCCAL?`, `DCAUTO 0/1` [DCCAL] | `DCCAL before i q after i q base i q best i q steps n jac a b c d auto x` | [DC calibration](#hardware-dc-calibration) |
 | `PCAP`, `PLSB`, `PLEVEL?`, `PRUN`, `PSTAT?`, `PDC`, `VFMSRC`, `STRSRC`, … [PARLIO] | see [PARLIO](#commands-parlio) | |
@@ -386,6 +388,56 @@ GFSK live (BLE advertising, 10 s per channel, `GFSK 4 2 1000 0`, `GAIN MANUAL 60
 **The hardware AGC breaks GFSK:** with `GAIN HARDWARE` only 14 CRC-ok/s at
 2426 MHz, with `GAIN MANUAL 60` 76/s (70: 49, 50: 59, 40: 57, 30: 47) — the AGC
 changes the gain inside packets. Use a fixed gain for GFSK and VFM.
+
+### GFSKL – long packet capture
+
+`GFSKL <rate_idx> <R> <kbps> <len> <sync_hex> <prefix24_hex> <mask24_hex> [<maxerr>]`
+runs the 32-bit sync-word demodulator on repeated 32,704-sample BIGCAP snapshots.
+The receiver checks the first three post-sync bytes against the masked prefix
+before collecting up to `len` bytes (3–1024). The prefix lets the decoder skip
+short control packets that share a sync word with the desired packets.
+
+For example, the mask `FFFBFF` matches both `A1 B2 C3` and `A1 B6 C3` when
+paired with prefix `A1B2C3`:
+
+```
+FREQK 2440000
+GAIN MANUAL 40
+GFSKL 4 1 4000 896 5DA31C96 A1B2C3 FFFBFF 2
+```
+
+`OK GFSKL` and `END GFSKL` use the same fields as their `GFSK` counterparts.
+Packet data uses the same `GPK` records and CRC32 for serial transfers. Stop
+the run by sending `STOP` on its own line. Samples from separate snapshots
+have a gap between them, which `END GFSKL` estimates from snapshot timestamps.
+Flag `0x02` marks a candidate that reached the end of its snapshot before the
+requested length. A candidate that reaches `len` has satisfied the capture
+length, so the host still needs to determine the actual protocol packet length.
+
+### GFSKHOP – slotted hopping receiver
+
+`HOPMAP <first_slot> <khz> [<khz> …]` sets up to 16 schedule entries (128 in
+all, 2400000–2500000 kHz, 0 skips the slot). During a run the same line changes
+the schedule without stopping it and has no reply. Any other line stops the run.
+
+`GFSKHOP <t0_us> <period_ns> <slots> <len> <sync_hex> <prefix24_hex> <mask24_hex> <maxerr>`
+captures one packet per time slot at 8 MS/s and 4 Mbit/s. `t0_us` is the
+`TIME?` clock value of a sync word in slot 0, and slot `k` uses schedule entry
+`k mod slots`. Each capture lasts 1.82 ms and starts 30 µs before the expected
+sync word. The packet is decoded while the next capture runs, and its position
+corrects the slot timing. The period must be at least 2.5 ms, and only one
+of just under 4 ms has been tested. Set the gain first, for example `GAIN MANUAL 40`.
+
+Every captured slot sends one record:
+
+* `HPK slot t_us n khz power cfo_hz errs crc` + n bytes: a packet. `power` is the
+  mean of I² + Q², and `cfo_hz` is a small-angle estimate that reads low for
+  large offsets.
+* `HMS slot khz power`: no packet with the sync word and prefix.
+
+`END GFSKHOP captures packets late overruns drift_ns tune_us unpack_us decode_us why`
+ends the run. The three times are maxima, measured at about 410, 1,510 and
+1,590 µs.
 
 ## Hardware DC calibration
 

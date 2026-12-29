@@ -79,10 +79,12 @@ function genStream({ fs, seconds, packets, bt = 0.5, noise = 0.02, dc = [0.03, -
   }
   return { words, iq, N, fs, truth };
 }
-function runGfsk(name, g, { words = 8192, gapUs = 89, R, sps, mode, len, sync = '0', nbits = 32, maxerr = 1, chan = 37, okonly = 0 }) {
+function runGfsk(name, g, { words = 8192, gapUs = 89, R, sps, mode, len, sync = '0', nbits = 32, maxerr = 1, chan = 37, okonly = 0, prefix, mask }) {
   const vf = path.join(VEC, `${name}.u32`), of = path.join(OUT, `${name}.bin`), gap = Math.round(gapUs * 1e-6 * g.fs);
   fs.writeFileSync(vf, Buffer.from(g.words.buffer));
-  const stat = execFileSync(HOST, ['gfsk', vf, of, g.fs, words, gap, R, sps, mode, len, sync, nbits, maxerr, chan, okonly].map(String), { encoding: 'utf8' }).trim();
+  const args = ['gfsk', vf, of, g.fs, words, gap, R, sps, mode, len, sync, nbits, maxerr, chan, okonly];
+  if (prefix !== undefined) { args[0] = 'gfskl'; args.push(prefix, mask); }
+  const stat = execFileSync(HOST, args.map(String), { encoding: 'utf8' }).trim();
   const b = fs.readFileSync(of), pk = [];
   for (let o = 0; o < b.length;) {
     const n = b.readUInt16LE(o + 8);
@@ -210,6 +212,27 @@ for (const [name, fsr, R, sps] of [['ble8', 8e6, 2, 4], ['ble4', 4e6, 1, 4], ['b
   const g = genStream({ fs: 8e6, seconds: 0.5, packets: [], seed: 51, noise: 0.05 });
   const res = runGfsk('ble_noise', g, { R: 2, sps: 4, mode: 0, len: 37, sync: '8E89BED6' });
   check('BLE on noise: no CRC-ok packets', !res.pk.some(p => p.flags & 1), `${res.pk.length} records, ${res.stat}`);
+}
+
+// ---------------- 7. Long sync-word packets with a masked payload prefix ----------------
+{
+  const sync = 0x5da31c96, r = rng(61);
+  const payload = type => Uint8Array.from([0xa1, type, 0xc3, ...Array.from({length: 877}, () => Math.floor(r() * 256))]);
+  const narrow = Uint8Array.from([0x17, 0x2e, ...Array(38).fill(0x5a)]);
+  const long = [payload(0xb2), payload(0xb6)];
+  const packets = [narrow, ...long].map(pay => ({
+    bits: [...msb(0xaaaaaaaa, 32), ...msb(sync, 32), ...Array.from(pay).flatMap(b => msb(b, 8))],
+    rate: 4e6, dev: 950e3, cfo: 180e3, amp: 0.4, gapUs: 80,
+  }));
+  const g = genStream({ fs: 8e6, seconds: 32704 / 8e6, packets, bt: 0, noise: 0.008, seed: 62 });
+  const config = { R: 1, sps: 2, mode: 1, len: 880, sync: '5DA31C96', prefix: 'A1B2C3', mask: 'FFFBFF', gapUs: 0 };
+  const complete = runGfsk('gfskl_complete', g, { ...config, words: 32704 });
+  check('Long GFSK skips the preceding control packet and retains both 880-byte packets',
+    complete.pk.length === 2 && long.every((expected, i) => complete.pk[i].flags === 0 && complete.pk[i].data.equals(Buffer.from(expected))), complete.stat);
+  const truncated = runGfsk('gfskl_trunc', g, { ...config, words: 8193 });
+  const cut = truncated.pk.find(p => p.blk === 0);
+  check('Long GFSK reports a truncated prefix at a capture boundary',
+    cut && (cut.flags & 2) && cut.n >= 3 && cut.n < long[0].length && cut.data.equals(Buffer.from(long[0].subarray(0, cut.n))), truncated.stat);
 }
 console.log(failures ? `${failures} FAILED` : 'all GFSK tests passed');
 process.exit(failures ? 1 : 0);
