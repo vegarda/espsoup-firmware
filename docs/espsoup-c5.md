@@ -30,7 +30,7 @@ Contents: [Compatibility](#compatibility) · [Hardware findings](#hardware-findi
 ## Compatibility
 
 * `INFO` stays `C5SDR 6 burst 16380`. `CAPS` additionally contains
-  `BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT GFSKLONG GFSKHOP DCCAL PARLIO VFMCOLOR`.
+  `BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT GFSKLONG GFSKHOP GFSKTRAIN DCCAL PARLIO VFMCOLOR`.
 * `LIMITS?` keeps all upstream keys and adds `maxSamples` (32704), `stream`,
   `cspec`, `ddc`, `spec`, `freqStepHz` (1000) and `lockMHz`
   (`[[2130,2730],[4790,5990]]`, the measured exact-tuning ranges).
@@ -137,6 +137,7 @@ All new commands are listed in `CAPS` by the token in brackets. Rate index
 | `GFSK <rate_idx> <R> <kbps> <mode> [<len> [<sync_hex> [<nbits> [<maxerr> [<chan> [<okonly>]]]]]]` [GFSKPKT] | see [GFSK](#gfsk--packet-catcher) | |
 | `GFSKL <rate_idx> <R> <kbps> <len> <sync_hex> <prefix24_hex> <mask24_hex> [<maxerr>]` [GFSKLONG] | see [GFSKL](#gfskl--long-packet-capture) | |
 | `GFSKHOP …`, `HOPMAP …` [GFSKHOP] | see [GFSKHOP](#gfskhop--slotted-hopping-receiver) | |
+| `GFSKTRAIN …`, `TRNLSB …` [GFSKTRAIN] | see [GFSKTRAIN](#gfsktrain--hopping-packet-trains) | drives the PARLIO pads |
 | `DSTAT?` | statistics of the last VFM/GFSK run | |
 | `DCCAL`, `DCCAL?`, `DCAUTO 0/1` [DCCAL] | `DCCAL before i q after i q base i q best i q steps n jac a b c d auto x` | [DC calibration](#hardware-dc-calibration) |
 | `PCAP`, `PLSB`, `PLEVEL?`, `PRUN`, `PSTAT?`, `PDC`, `VFMSRC`, `STRSRC`, … [PARLIO] | see [PARLIO](#commands-parlio) | |
@@ -438,6 +439,33 @@ Every captured slot sends one record:
 `END GFSKHOP captures packets late overruns drift_ns tune_us unpack_us decode_us why`
 ends the run. The three times are maxima, measured at about 410, 1,510 and
 1,590 µs.
+
+### GFSKTRAIN – hopping packet trains
+
+`GFSKTRAIN <t0_us> <period_ns> <slots> <len> <skip> <sync_hex> <maxerr> <lead_us> <window_us>`
+receives every packet behind a 32-bit sync word in time slots that carry long
+bursts, at 4 Mbit/s. The gap-free [PARLIO path](#gap-free-parlio-path) runs at
+8 MS/s with 4+4 bits, so the same caution about driven pads applies. The
+schedule comes from `HOPMAP`. `TRNLSB <first_slot> <lsb> [<lsb> …]` sets the
+4-bit window of each slot (0–6). Both lines may be sent during a run without a
+reply, and any other line stops it.
+
+`t0_us` is the time of the first sync word in slot 0. Each window opens
+`lead_us` earlier. Every slot is timed from the first packet of the slot before
+it, because the sender's frames may vary in length. `skip` is the distance in
+samples from a sync word to the next search. The window must end at least
+0.9 ms before the period does.
+
+* `TRN slot t_us khz lsb level bytes crc` + bytes: one slot. `t_us` is the start
+  of the window and `level` is 4 × amplitude² in code units. An amplitude of
+  2–4 codes decodes best, and above 6 the samples wrap.
+* The bytes are records of `u32` sample offset of the sync word in the window,
+  `u8` sync errors, `u8` length, then the bits after the sync word.
+* `END GFSKTRAIN slots packets late lapped overruns drift_ns tune_us decode_us why`
+
+`tests/espsoup/train_host.c` runs the decoder on the host. On 50 recorded 4 ms
+windows of a real transmitter reduced to 4+4 bits, about 94 % of the packets found
+at 2–3.5 codes had a valid CRC. Not yet measured on hardware.
 
 ## Hardware DC calibration
 
