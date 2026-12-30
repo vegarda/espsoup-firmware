@@ -21,6 +21,7 @@ static uint8_t trn_lsb[HOP_SLOTS];
 static unsigned trn_clean; static uint32_t trn_cleancrc;    /* TRNCLEAN */
 static uint32_t trn_drop, trn_dropmask;             /* TRNDROP: filler packets that stay on the board */
 static uint8_t trn_skip[32]; static unsigned trn_skipat;  /* TRNSKIP */
+static unsigned trn_fine; static int32_t trn_rate;  /* TRNFINE */
 static uint32_t trn_khz; static unsigned trn_win;   /* channel and window in use */
 
 /* TRNLSB <first slot> <lsb> [<lsb> ...]: window I[lsb+3:lsb], 0..6 */
@@ -109,7 +110,7 @@ static void trn_run(int64_t t0_us, uint32_t period_ns, unsigned slots, unsigned 
     int64_t t0_ns = t0_us * 1000, k = (esp_timer_get_time() + 5000 - t0_us) * 1000 / period_ns + 1;
     int32_t drift_ns = 0; int64_t ready = -1;                /* slot that was tuned in time while the one before it was decoded */
     int64_t progress = esp_timer_get_time(); unsigned last_tail = 0;
-    train_t t = {.ph = ph, .ring = PC_BANK1, .ring_size = PE_RING, .sync = sync, .maxerr = maxerr, .len = len, .skip = skip, .longskip = longskip, .drop = trn_drop, .dropmask = trn_dropmask, .clean = trn_clean, .cleancrc = trn_cleancrc, .skipset = trn_skip};
+    train_t t = {.ph = ph, .ring = PC_BANK1, .ring_size = PE_RING, .sync = sync, .maxerr = maxerr, .len = len, .skip = skip, .longskip = longskip, .drop = trn_drop, .dropmask = trn_dropmask, .clean = trn_clean, .cleancrc = trn_cleancrc, .skipset = trn_skip, .fine = trn_fine, .rate = trn_rate};
     while (!stop) {
         /* next slot that is in the schedule and can still be reached */
         uint32_t khz = 0; int64_t tk = 0; unsigned empty = 0;
@@ -198,6 +199,11 @@ static bool train_command(const char *line) {
         if (sscanf(line + 8, "%" SCNx32 " %" SCNx32 " %c", &v, &k, &x) != 2) { reply("ERR train_drop\n"); return true; }
         trn_drop = v; trn_dropmask = k; reply("OK\n"); return true;
     }
+    if (!strncmp(line, "TRNFINE ", 8)) {   /* <bytes, 0 = off> <1/65536 sample per byte> */
+        unsigned n; int v; char x;
+        if (sscanf(line + 8, "%u %d %c", &n, &v, &x) != 2 || n > 880 || v < -1000 || v > 1000) { reply("ERR train_fine\n"); return true; }
+        trn_fine = n; trn_rate = v; reply("OK\n"); return true;
+    }
     if (!strncmp(line, "TRNCLEAN ", 9)) {
         unsigned n; uint32_t v; char x;
         if (sscanf(line + 9, "%u %" SCNx32 " %c", &n, &v, &x) != 2 || (n && (n < 8 || n > 240))) { reply("ERR train_clean\n"); return true; }
@@ -206,7 +212,7 @@ static bool train_command(const char *line) {
     if (strncmp(line, "GFSKTRAIN ", 10)) return false;
     int64_t t0; uint32_t per, sync; unsigned slots, len, skip, longskip, maxerr, lead, win; char extra;
     if (sscanf(line + 10, "%" SCNd64 " %" SCNu32 " %u %u %u %u %" SCNx32 " %u %u %u %c", &t0, &per, &slots, &len, &skip, &longskip, &sync, &maxerr, &lead, &win, &extra) != 10 ||
-        t0 < 0 || t0 > esp_timer_get_time() || per < 2500000u || per > 100000000u || !slots || slots > HOP_SLOTS || len < 3 || len > 250 ||
+        t0 < 0 || t0 > esp_timer_get_time() || per < 2500000u || per > 100000000u || !slots || slots > HOP_SLOTS || len < 3 || len > 880 ||
         skip < 64 || skip > 16u * len + 64 || (longskip && (longskip < skip || longskip > 16u * len + 64)) || maxerr > 4 || lead < 20 || lead > 1000 || win < 500 || win > 90000 || win * 1000u + 900000u > per) {
         reply("ERR train_args\n"); return true;
     }

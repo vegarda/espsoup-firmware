@@ -67,6 +67,8 @@ typedef struct {
     uint32_t drop, dropmask; unsigned dropped, found;
     unsigned clean; uint32_t cleancrc;
     const uint8_t *skipset; unsigned skipat;      /* clean packets whose byte `skipat` is in this 256-bit set are only counted */
+    unsigned fine; int32_t rate;  /* packets of at least `fine` bytes are sampled between two samples (0 = off); rate: how
+                                   * much later the sender's bits get, in 1/65536 sample per byte */
     uint32_t raw;           /* unstuffed size incl. CRC (0 = off) and the CRC-32 over it that marks a good packet */
       /* packets whose first 32 bits match are counted, not stored (mask 0 = off) */
 } train_t;
@@ -82,11 +84,47 @@ static inline int32_t train_step(const train_t *t, uint32_t o) {
     return (int8_t)(uint8_t)(t->ph[t->ring[train_wrap(t, o + 2)]] - t->ph[t->ring[o]]);
 }
 
+/* Bits of a long packet.  At two samples per bit the nearest sample can be a quarter bit off, and the clocks drift
+ * apart over a thousand bytes.  So the phase step is interpolated between two sample positions: the place comes from
+ * the eye opening of the sync word at three positions, and moves by t->rate per byte. */
+static void TRAIN_ATTR train_bits_fine(const train_t *t, uint32_t start, uint32_t so, int32_t e0, int32_t e1, int32_t thr, uint8_t *r) {
+    (void)start;
+    /* e[i]: eye at so + i - 1.  The best of the middle ones and its two neighbours give a parabola. */
+    int32_t e[4] = {0, e0, e1, 0}; uint32_t a = so ? so - 1 : t->ring_size - 1, c = train_wrap(t, so + 2);
+    for (unsigned j = 0; j < 32; j++) {
+        int32_t x = train_step(t, a), y = train_step(t, c);
+        if ((t->sync >> (31 - j)) & 1u) { e[0] += x; e[3] += y; } else { e[0] -= x; e[3] -= y; }
+        a = train_wrap(t, a + 2); c = train_wrap(t, c + 2);
+    }
+    unsigned m = e1 > e0 ? 2 : 1;
+    int32_t bend = 2 * e[m] - e[m - 1] - e[m + 1], pos = bend > 0 ? (e[m + 1] - e[m - 1]) * 32768 / bend : 0;
+    if (pos > 32768) pos = 32768;
+    if (pos < -32768) pos = -32768;
+    pos += (int32_t)(m - 1) * 65536;                    /* samples after `so`, times 65536 */
+    if (pos < 0) pos = 0;
+    uint32_t q = train_wrap(t, so + 64);
+    for (unsigned b = 0; b < t->len; b++, pos += t->rate) {
+        uint32_t o = train_wrap(t, q + (uint32_t)(pos >> 16)); const int32_t w = (pos >> 8) & 255, u = 256 - w, limit = thr * 256;
+        unsigned v = 0;
+        if (o + 20 < t->ring_size) {
+            const uint8_t *s = t->ring + o, *ph = t->ph; int32_t p0 = ph[s[0]], p1 = ph[s[1]];
+            for (unsigned j = 0; j < 8; j++) {
+                s += 2;
+                int32_t n0 = ph[s[0]], n1 = ph[s[1]];
+                v = (v << 1) | (unsigned)((int8_t)(uint8_t)(n0 - p0) * u + (int8_t)(uint8_t)(n1 - p1) * w > limit);
+                p0 = n0; p1 = n1;
+            }
+        } else for (unsigned j = 0; j < 8; j++) { v = (v << 1) | (unsigned)(train_step(t, o) * u + train_step(t, train_wrap(t, o + 1)) * w > limit); o = train_wrap(t, o + 2); }
+        r[b] = (uint8_t)v;
+        q = train_wrap(t, q + 16);
+    }
+}
+
 /* Decode until `end` (samples available, exclusive).  Packets that do not fit yet are left for the next call.
  * Appends records of TRAIN_REC + len bytes to out and returns the bytes written; *first = position of the
  * first sync word found in this call (unchanged when none). */
 static unsigned TRAIN_ATTR train_decode(train_t *t, uint32_t end, uint8_t *out, unsigned room, uint32_t base, uint32_t *first) {
-    unsigned used = 0; const uint32_t need = 2 + 2 + 16u * t->len;
+    unsigned used = 0; const uint32_t need = 2 + 2 + 16u * t->len + (t->fine ? 2u : 0u);
     while ((int32_t)(end - t->pos) >= 3) {
         /* Fast scan of the contiguous part.  Stops on a sample that may complete a sync word, without consuming it. */
         if (t->fill >= 63 && t->off + 8 < t->ring_size) {
@@ -132,7 +170,8 @@ static unsigned TRAIN_ATTR train_decode(train_t *t, uint32_t end, uint8_t *out, 
                 uint8_t *r = out + used; uint32_t rel = start - base;
                 r[0] = rel; r[1] = rel >> 8; r[2] = rel >> 16; r[3] = train_pop(x);
                 r += TRAIN_REC;
-                for (unsigned b = 0; b < t->len; b++) {
+                if (t->fine && t->len >= t->fine) train_bits_fine(t, start, so, e0, e1, thr, r);
+                else for (unsigned b = 0; b < t->len; b++) {
                     unsigned v = 0;
                     if (q + 18 < t->ring_size) {
                         const uint8_t *c = t->ring + q; int32_t a = t->ph[c[0]];

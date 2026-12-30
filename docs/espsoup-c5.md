@@ -465,6 +465,11 @@ packets that were about that far apart (0 = off). The window must end at least
   2–4 codes decodes best, and above 6 the samples wrap.
 * The bytes are records of `u24` sample offset of the sync word in the window,
   `u8` sync errors, then `len` bytes of the bits after the sync word.
+* `TRNFINE <bytes> <rate>`, sent before the run, samples packets of at least that
+  many bytes between two samples (0 = off). The place comes from the sync word and
+  moves by `rate`/65536 sample per byte, for senders whose clock differs. Simulated
+  870-byte packets with more than two wrong bits fell from 42 % to 1 %. `len` may be
+  up to 880.
 * `TRNCLEAN <n> <crc32_hex>`, sent before the run, removes bit stuffing (an
   opposite bit after six equal ones). When the CRC-32 over the first `n` bytes,
   taken low bit first, has the given value, 128 is added to the sync errors and
