@@ -469,6 +469,10 @@ packets that were about that far apart (0 = off). The window must end at least
   opposite bit after six equal ones). When the CRC-32 over the first `n` bytes,
   taken low bit first, has the given value, 128 is added to the sync errors and
   only `n − 4` of these bytes follow. Whitening is left to the host.
+  `TRNSKIP <byte> <hex values>`, also during a run, only counts clean packets with
+  one of these values (two digits each, `-` for none) in that byte. A host can use
+  it to leave out part of the data on purpose when USB is too slow for all of it.
+  Other packets that repeat the one before them are sent once.
 * `END GFSKTRAIN slots packets late lapped overruns drift_ns tune_us decode_us slip why`
 
 `tests/espsoup/train_host.c` runs the decoder on the host. On 50 recorded 4 ms

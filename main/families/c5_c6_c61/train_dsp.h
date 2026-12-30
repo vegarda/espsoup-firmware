@@ -65,7 +65,9 @@ typedef struct {
     uint32_t sh[2]; unsigned fill;               /* bit history per sample phase */
     uint32_t last; unsigned longskip;            /* previous sync word; longskip: used after packets that far apart (0 = off) */
     uint32_t drop, dropmask; unsigned dropped, found;
-    unsigned clean; uint32_t cleancrc;           /* unstuffed size incl. CRC (0 = off) and the CRC-32 over it that marks a good packet */
+    unsigned clean; uint32_t cleancrc;
+    const uint8_t *skipset; unsigned skipat;      /* clean packets whose byte `skipat` is in this 256-bit set are only counted */
+    uint32_t raw;           /* unstuffed size incl. CRC (0 = off) and the CRC-32 over it that marks a good packet */
       /* packets whose first 32 bits match are counted, not stored (mask 0 = off) */
 } train_t;
 
@@ -73,7 +75,7 @@ static inline uint32_t train_pop(uint32_t v) {
     v -= (v >> 1) & 0x55555555u; v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
     return (((v + (v >> 4)) & 0x0f0f0f0fu) * 0x01010101u) >> 24;
 }
-static void train_seek(train_t *t, uint32_t pos, uint32_t off) { t->pos = pos; t->off = off % t->ring_size; t->fill = 0; t->last = pos; t->dropped = t->found = 0; }
+static void train_seek(train_t *t, uint32_t pos, uint32_t off) { t->pos = pos; t->off = off % t->ring_size; t->fill = 0; t->last = pos; t->dropped = t->found = 0; t->raw = 0; }
 static inline uint32_t train_wrap(const train_t *t, uint32_t o) { return o >= t->ring_size ? o - t->ring_size : o; }
 /* Phase step over one bit that starts at ring offset o. */
 static inline int32_t train_step(const train_t *t, uint32_t o) {
@@ -147,8 +149,13 @@ static unsigned TRAIN_ATTR train_decode(train_t *t, uint32_t end, uint8_t *out, 
                         size = t->clean - 4;
                         for (unsigned b = 0; b < size; b++) r[b] = u[b];
                         out[used + 3] |= 128;
+                        if (t->skipset && (t->skipset[u[t->skipat] >> 3] >> (u[t->skipat] & 7u)) & 1u) size = 0;
                     }
-                    used += TRAIN_REC + size;
+                    /* Control packets are sent several times in a row: keep the first copy */
+                    unsigned same = size == t->len && t->clean && t->raw && t->raw - 1 + TRAIN_REC + size == used ? 1 : 0;
+                    for (unsigned b = 0; same && b < 32 && b < size; b++) same = r[b] == out[t->raw - 1 + TRAIN_REC + b];
+                    if (!size) t->dropped++;
+                    else if (!same) { t->raw = size == t->len ? used + 1 : 0; used += TRAIN_REC + size; }
                 }
                 /* jump close to the next sync word */
                 uint32_t to = start + (t->longskip && start - t->last >= t->longskip && start - t->last < t->longskip + 64 ? t->longskip : t->skip), d = to - t->pos;

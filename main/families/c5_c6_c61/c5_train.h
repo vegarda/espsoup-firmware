@@ -20,6 +20,7 @@
 static uint8_t trn_lsb[HOP_SLOTS];
 static unsigned trn_clean; static uint32_t trn_cleancrc;    /* TRNCLEAN */
 static uint32_t trn_drop, trn_dropmask;             /* TRNDROP: filler packets that stay on the board */
+static uint8_t trn_skip[32]; static unsigned trn_skipat;  /* TRNSKIP */
 static uint32_t trn_khz; static unsigned trn_win;   /* channel and window in use */
 
 /* TRNLSB <first slot> <lsb> [<lsb> ...]: window I[lsb+3:lsb], 0..6 */
@@ -31,6 +32,15 @@ static bool trn_lsb_line(const char *s) {
     while (*s == ' ') s++;
     if (*s || !n || at >= HOP_SLOTS || at + n > HOP_SLOTS) return false;
     for (unsigned j = 0; j < n; j++) trn_lsb[at + j] = (uint8_t)v[j];
+    return true;
+}
+/* TRNSKIP <byte> <hex values, two digits each, or -> */
+static bool trn_skip_line(const char *s) {
+    unsigned at, v; int used; uint8_t set[32] = {0};
+    if (sscanf(s, "%u %n", &at, &used) != 1 || at >= 64) return false;
+    s += used;
+    if (strcmp(s, "-")) for (; *s; s += 2) { if (sscanf(s, "%2x%n", &v, &used) != 1 || used != 2) return false; set[v >> 3] |= (uint8_t)(1u << (v & 7u)); }
+    memcpy(trn_skip, set, sizeof(set)); trn_skipat = at;
     return true;
 }
 static void trn_window(unsigned lsb) {
@@ -99,7 +109,7 @@ static void trn_run(int64_t t0_us, uint32_t period_ns, unsigned slots, unsigned 
     int64_t t0_ns = t0_us * 1000, k = (esp_timer_get_time() + 5000 - t0_us) * 1000 / period_ns + 1;
     int32_t drift_ns = 0; int64_t ready = -1;                /* slot that was tuned in time while the one before it was decoded */
     int64_t progress = esp_timer_get_time(); unsigned last_tail = 0;
-    train_t t = {.ph = ph, .ring = PC_BANK1, .ring_size = PE_RING, .sync = sync, .maxerr = maxerr, .len = len, .skip = skip, .longskip = longskip, .drop = trn_drop, .dropmask = trn_dropmask, .clean = trn_clean, .cleancrc = trn_cleancrc};
+    train_t t = {.ph = ph, .ring = PC_BANK1, .ring_size = PE_RING, .sync = sync, .maxerr = maxerr, .len = len, .skip = skip, .longskip = longskip, .drop = trn_drop, .dropmask = trn_dropmask, .clean = trn_clean, .cleancrc = trn_cleancrc, .skipset = trn_skip};
     while (!stop) {
         /* next slot that is in the schedule and can still be reached */
         uint32_t khz = 0; int64_t tk = 0; unsigned empty = 0;
@@ -116,6 +126,7 @@ static void trn_run(int64_t t0_us, uint32_t period_ns, unsigned slots, unsigned 
             /* sample index of the window */
             int64_t from = tk * 8 - trn_zero, to = from + (int64_t)win * 8;
             uint32_t base = (uint32_t)from; unsigned used = 0; bool ok = true;
+            t.skipat = trn_skipat;
             train_seek(&t, base, (uint32_t)(from % PE_RING));
             lim = tk + win + 20000;
             for (;;) {
@@ -159,7 +170,7 @@ static void trn_run(int64_t t0_us, uint32_t period_ns, unsigned slots, unsigned 
         while (burst_serial_poll_run_line(l, sizeof(l))) {
             int us; char x;
             if (sscanf(l, "TRNADJ %d %c", &us, &x) == 1 && us > -100000 && us < 100000) { t0_ns += (int64_t)us * 1000; drift_ns += us * 1000; continue; }
-            if (!(!strncmp(l, "HOPMAP ", 7) && hop_map_line(l + 7)) && !(!strncmp(l, "TRNLSB ", 7) && trn_lsb_line(l + 7))) stop = true;
+            if (!(!strncmp(l, "HOPMAP ", 7) && hop_map_line(l + 7)) && !(!strncmp(l, "TRNLSB ", 7) && trn_lsb_line(l + 7)) && !(!strncmp(l, "TRNSKIP ", 8) && trn_skip_line(l + 8))) stop = true;
         }
         ring_pump();
         if (st_tail != last_tail || !ring_used()) { last_tail = st_tail; progress = esp_timer_get_time(); }
@@ -181,6 +192,7 @@ static void trn_run(int64_t t0_us, uint32_t period_ns, unsigned slots, unsigned 
  * search; longskip: the same after two packets that were at least this far apart (0 = off) */
 static bool train_command(const char *line) {
     if (!strncmp(line, "TRNLSB ", 7)) { reply(trn_lsb_line(line + 7) ? "OK\n" : "ERR train_lsb\n"); return true; }
+    if (!strncmp(line, "TRNSKIP ", 8)) { reply(trn_skip_line(line + 8) ? "OK\n" : "ERR train_skip\n"); return true; }
     if (!strncmp(line, "TRNDROP ", 8)) {
         uint32_t v, k; char x;
         if (sscanf(line + 8, "%" SCNx32 " %" SCNx32 " %c", &v, &k, &x) != 2) { reply("ERR train_drop\n"); return true; }
