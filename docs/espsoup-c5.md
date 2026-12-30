@@ -442,30 +442,38 @@ ends the run. The three times are maxima, measured at about 410, 1,510 and
 
 ### GFSKTRAIN – hopping packet trains
 
-`GFSKTRAIN <t0_us> <period_ns> <slots> <len> <skip> <sync_hex> <maxerr> <lead_us> <window_us>`
+`GFSKTRAIN <t0_us> <period_ns> <slots> <len> <skip> <longskip> <sync_hex> <maxerr> <lead_us> <window_us>`
 receives every packet behind a 32-bit sync word in time slots that carry long
 bursts, at 4 Mbit/s. The gap-free [PARLIO path](#gap-free-parlio-path) runs at
 8 MS/s with 4+4 bits, so the same caution about driven pads applies. The
 schedule comes from `HOPMAP`. `TRNLSB <first_slot> <lsb> [<lsb> …]` sets the
 4-bit window of each slot (0–6). Both lines may be sent during a run without a
-reply, and any other line stops it.
+reply, and any other line stops it. `TRNDROP <value32_hex> <mask32_hex>`, sent before
+the run, keeps packets on the board whose first 32 bits match. They are only counted.
+`TRNADJ <us>` moves the slot times during a run, for when the first packets of the slots
+are more than 0.5 ms off and the receiver cannot correct itself.
 
 `t0_us` is the time of the first sync word in slot 0. Each window opens
 `lead_us` earlier. Every slot is timed from the first packet of the slot before
 it, because the sender's frames may vary in length. `skip` is the distance in
-samples from a sync word to the next search. The window must end at least
+samples from a sync word to the next search, and `longskip` replaces it after two
+packets that were about that far apart (0 = off). The window must end at least
 0.9 ms before the period does.
 
-* `TRN slot t_us khz lsb level bytes crc` + bytes: one slot. `t_us` is the start
+* `TRN slot t_us khz lsb level dropped bytes crc` + bytes: one slot. `t_us` is the start
   of the window and `level` is 4 × amplitude² in code units. An amplitude of
   2–4 codes decodes best, and above 6 the samples wrap.
-* The bytes are records of `u32` sample offset of the sync word in the window,
-  `u8` sync errors, `u8` length, then the bits after the sync word.
-* `END GFSKTRAIN slots packets late lapped overruns drift_ns tune_us decode_us why`
+* The bytes are records of `u24` sample offset of the sync word in the window,
+  `u8` sync errors, then `len` bytes of the bits after the sync word.
+* `TRNCLEAN <n> <crc32_hex>`, sent before the run, removes bit stuffing (an
+  opposite bit after six equal ones). When the CRC-32 over the first `n` bytes,
+  taken low bit first, has the given value, 128 is added to the sync errors and
+  only `n − 4` of these bytes follow. Whitening is left to the host.
+* `END GFSKTRAIN slots packets late lapped overruns drift_ns tune_us decode_us slip why`
 
 `tests/espsoup/train_host.c` runs the decoder on the host. On 50 recorded 4 ms
 windows of a real transmitter reduced to 4+4 bits, about 94 % of the packets found
-at 2–3.5 codes had a valid CRC. Not yet measured on hardware.
+at 2–3.5 codes had a valid CRC.
 
 ## Hardware DC calibration
 
